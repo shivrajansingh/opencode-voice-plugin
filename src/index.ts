@@ -55,7 +55,7 @@ interface VoiceSettings {
   speed: number;
 }
 
-const RUNTIME_VERSION = 9;
+const RUNTIME_VERSION = 10;
 
 interface VoiceRuntime {
   version: number;
@@ -352,6 +352,7 @@ async function createRuntime(
         if (!runtime.settings.enabled) return;
         if (
           runtime.options.clientPlayback &&
+          Math.abs(runtime.options.playbackRate - 1) < 0.01 &&
           runtime.guiSeenAt !== undefined &&
           Date.now() - runtime.guiSeenAt < 15_000 &&
           runtime.emitSpeak
@@ -526,6 +527,11 @@ export default Plugin.define({
           const controller = runtime.orchestrator;
           if (!controller) return { ok: false, error: "The orchestrator is not available." };
           return controller.ask(ctx as unknown as OrchestratorContext, request.sessionID, request.text);
+        },
+        prompt: async (input) => {
+          const request = input as { sessionID: string; text: string };
+          await ctx.session.prompt({ sessionID: request.sessionID, text: request.text });
+          return { ok: true };
         },
         audio: async (input, callContext) => {
           const request = input as { text: string };

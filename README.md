@@ -8,10 +8,10 @@ Speech-to-text runs locally with Whisper, so your microphone audio never leaves 
 machine.
 
 When a session finishes, the plugin reads the final assistant reply aloud. Replies from
-subagent sessions stay silent by default. In the desktop app, three icon buttons in the
+subagent sessions stay silent by default. In the desktop app, three controls in the
 row directly above the composer show when the plugin is listening, transcribing, or
-speaking: a speaker for spoken replies, a microphone for dictation, and a waveform for
-hands-free conversation mode.
+speaking: a speaker pill for spoken replies, a microphone pill for dictation, and a
+waveform pill for hands-free conversation mode.
 
 ## Features
 
@@ -25,19 +25,20 @@ hands-free conversation mode.
 - Speaks each reply exactly once, even when OpenCode loads the plugin for more than one location.
 - Speaks in short batches of at most two sentences and prepares the next batch while the
   current one plays, so audio starts sooner and continues without long gaps.
-- Adds three icon buttons in the row directly above the composer: a speaker for
-  spoken replies, a microphone for dictation, and a waveform for conversation mode.
-- The speaker icon switches spoken replies on and off. Turning it off stops current
+- Adds three pill controls in the row directly above the composer, each with an icon
+  and a short label: a speaker for spoken replies, a microphone for dictation, and a
+  waveform for conversation mode.
+- The speaker pill switches spoken replies on and off. Turning it off stops current
   playback immediately and remembers the choice across restarts.
-- The microphone icon records one request, writes the transcript into the composer,
+- The microphone pill records one request, writes the transcript into the composer,
   and keeps the next reply silent. It does not auto-send. Recording ends after five
   seconds of silence.
-- The waveform icon starts the hands-free loop: listen, transcribe, send, speak the
+- The waveform pill starts the hands-free loop: listen, transcribe, send, speak the
   answer, and listen again. Each turn is transcribed after five seconds of silence.
   Conversation mode belongs to one project; switching to another project turns it off.
-- The icons are neutral when idle, with no text. A small spinner appears while the
-  plugin starts or waits for the server. Red **Listening** shows while recording;
-  green **Speaking** shows while a reply is read aloud.
+- Idle pills read **Voice on**, **Dictate**, and **Conversation**. A spinner appears
+  while the plugin starts or waits for the server. Red **Listening** shows while
+  recording; green **Speaking** shows while a reply is read aloud.
 - Adds keyboard shortcuts and command-palette entries for talk, voice mode, spoken
   replies, stop, and a test sentence.
 - Adds a `voice_speak` tool so agents can read short messages aloud.
@@ -52,7 +53,7 @@ hands-free conversation mode.
 
 ## Requirements
 
-- OpenCode 2.3 or newer. The floating controls and voice mode need the desktop app.
+- OpenCode 2.6.3 or newer. The composer pills and voice mode need the desktop app.
 - For orchestrator mode (on by default), an agent named `voice-orchestrator` in your
   OpenCode configuration. See `examples/opencode.jsonc` for the required agent prompt.
 - A reachable Kokoro service. The default is `http://localhost:8880`. If the service
@@ -74,7 +75,8 @@ used by the OpenCode Custom Harness:
 
 ## Install
 
-Build both the server and desktop GUI parts:
+Build the server part (the desktop GUI is a zero-build Psychoscript plugin loaded
+directly from the package):
 
 ```bash
 cd opencode-voice-plugin
@@ -102,32 +104,37 @@ Then add the local package to your OpenCode configuration, either globally in
 ```
 
 OpenCode reloads plugins when the configuration changes. A local package path is
-rescanned when it loads. If a GUI part was added to an already loaded package, point
-the config at a fresh copy or restart the app once so OpenCode rereads the package
-exports.
+rescanned when it loads. If the GUI export was added or changed in an already loaded
+package, quit and reopen OpenCode once so it rereads the package exports.
+
+On first run, OpenCode asks you to enable the **Voice** GUI plugin and lists the two
+capabilities it requests: session control (`server-write`, used to call the voice RPC)
+and microphone access. You can also enable, disable, or reload it in **Settings >
+Extensions > Plugins**. Editing the plugin files changes their fingerprint, so OpenCode
+asks again.
 
 ## Using voice input
 
-OpenCode places these three icon buttons in the row directly above the text area. The
+OpenCode places these three pills in the row directly above the text area. The
 plugin API does not expose the text area's right edge, so this is the closest
 supported position.
 
-- **Speaker icon (spoken replies):** click the speaker to mute or unmute all spoken
+- **Speaker pill (spoken replies):** click the speaker to mute or unmute all spoken
   replies. Muting stops the current audio and clears anything waiting to play. A muted
   speaker means replies stay silent even in conversation mode. The choice is saved.
-- **Microphone icon (dictation):** click the microphone, speak, and pause. After
+- **Microphone pill (dictation):** click the microphone, speak, and pause. After
   five seconds of silence the transcript is inserted into the composer so you can
   edit it. The plugin does not send it automatically, and the next reply is not
   spoken. Click the microphone again to finish early.
-- **Waveform icon (conversation):** click the waveform, or press
+- **Waveform pill (conversation):** click the waveform, or press
   `Cmd/Ctrl+Shift+U`. Speak naturally. The plugin waits for five seconds of silence,
   transcribes the turn, sends it, speaks the answer, and listens again. Conversation
   mode runs in one project at a time. Switching to another project stops it there, so
   audio and transcripts cannot cross projects.
-- **Button states:** idle is the icon alone. A spinner means the plugin is starting
-  or waiting for the server. A muted speaker means spoken replies are off. Red
-  **Listening** means it is recording. Green **Speaking** means audio is actually
-  playing.
+- **Pill states:** idle pills read **Voice on**, **Dictate**, and **Conversation**. A
+  spinner means the plugin is starting or waiting for the server. **Voice off** means
+  spoken replies are off. Red **Listening** means it is recording. Green **Speaking**
+  means audio is actually playing.
 - **Short sounds are ignored.** A recording needs at least two words to count as
   speech. Music, noise, and single sounds are dropped instead of sent, and
   conversation mode keeps listening.
@@ -166,10 +173,11 @@ running you can ask another question: it answers directly only when certain, and
 otherwise spawns another subagent. The shipped prompt forbids guessing and forbids
 claiming a task is complete unless the board says so.
 
-In conversation mode, orchestrator audio plays inside the OpenCode window. Starting
-to speak while it plays immediately pauses the speaker, cancels pending
-orchestrator/summary turns on the server, records your interruption from its onset,
-and sends the new request through the orchestrator.
+In conversation mode, starting to speak while an orchestrator reply plays stops the
+speaker, cancels pending orchestrator/summary turns on the server, keeps the start of
+your interruption, and sends the new request through the orchestrator. When
+`playbackRate` is `1` and `clientPlayback` is on, the reply plays inside the OpenCode
+window; for other rates the server player handles playback at the requested rate.
 
 ## Options
 
@@ -185,7 +193,7 @@ and sends the new request through the orchestrator.
 | `orchestrator` | boolean | `true` | Route conversation-mode turns through the voice orchestrator and background tasks. Falls back to normal prompts without the orchestrator agent. |
 | `orchestratorAgent` | string | `voice-orchestrator` | Agent ID used for orchestrator turns and task summaries. |
 | `orchestratorTimeoutMs` | number | `90000` | Maximum wait for an orchestrator reply before speaking an error. |
-| `clientPlayback` | boolean | `true` | Play orchestrator replies and task summaries in the OpenCode window with local Kokoro audio so barge-in can cancel the speaker instantly. Falls back to the server audio player when no window is connected. |
+| `clientPlayback` | boolean | `true` | Play orchestrator replies and task summaries in the OpenCode window with local Kokoro audio when `playbackRate` is `1`, so barge-in can cancel the speaker instantly. Other playback rates use the server audio player, as does a disconnected window. |
 | `speakOnIdle` | boolean | `true` | Speak the final assistant reply when a session becomes idle. |
 | `speakSubagents` | boolean | `false` | Speak final replies from child (subagent) sessions. Off by default. |
 | `announceFinished` | boolean | `false` | Say "Finished." when a parent session ends with no text. |
@@ -249,11 +257,14 @@ each child speaks its own reply when it finishes, and the parent speaks its fina
 summary afterwards. A `session.idle` event listener is used automatically when the
 idle hook is unavailable.
 
-The desktop GUI part adds the microphone and waveform icons above the composer. It
-records with the browser `MediaRecorder`, sends the audio to the server over a typed
-RPC, and either inserts the transcript or sends it as the next prompt. The server
-emits `speaking` and `idle` RPC events, which drive the icons and the conversation
-loop. Dictation mode tells the server to keep the next reply silent.
+The desktop GUI part is a Psychoscript plugin with its own `plugin.toml` manifest. It
+adds the three composer pills and records through the host `Audio` capture service as
+PCM, wraps it as WAV, sends the audio to the server over the typed RPC, and either
+inserts the transcript or sends it as the next prompt. The server emits `speaking` and
+`idle` RPC events, which drive the pills and the conversation loop, and `speak` events
+for window playback when the playback rate is `1`. Dictation mode tells the server to
+keep the next reply silent. While a reply plays in conversation mode, the GUI monitors
+the microphone level for barge-in and stops playback when you start speaking.
 
 OpenCode can load a local plugin for both the project and its `.opencode`
 directory. The plugin shares one runtime and one speech queue across those
@@ -268,10 +279,13 @@ written to the system temp directory, played once, and deleted.
   (macOS), `mpv` or `ffplay` (Linux), or set `player` explicitly.
 - **Kokoro errors.** Check `curl http://localhost:8880/health` and set
   `debug: true`, then inspect the OpenCode server log.
-- **No voice buttons.** Voice output still works from the server part. The two
-  buttons need OpenCode Desktop. Reload the window after a rebuild.
-- **Microphone is blocked.** Allow OpenCode in macOS **Privacy & Security >
-  Microphone**, then reload the window.
+- **No voice pills.** Voice output still works from the server part. The pills need
+  OpenCode Desktop 2.6.3 or newer. Enable the **Voice** plugin in **Settings >
+  Extensions > Plugins**, or quit and reopen OpenCode after updating the package. If
+  it is disabled, the server log shows why.
+- **Microphone is blocked.** Approve the plugin's **microphone** capability when
+  OpenCode asks, allow OpenCode in macOS **Privacy & Security > Microphone**, then
+  reload the plugin.
 - **No transcript.** Check `whisper-cli`, `ffmpeg`, and the model path. The status RPC
   reports whether the model is ready.
 - **Speech is too long.** Lower `maxChars` or raise `minChars`.

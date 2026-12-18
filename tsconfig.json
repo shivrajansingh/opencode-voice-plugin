@@ -15,6 +15,5 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/**/*.ts"],
-  "exclude": ["src/gui.tsx"]
+  "include": ["src/**/*.ts"]
 }
