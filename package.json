@@ -1,6 +1,6 @@
 {
   "name": "opencode-voice-plugin",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Spoken assistant replies and local voice input for OpenCode, powered by Kokoro TTS and Whisper.",
   "type": "module",
   "main": "./dist/index.js",
@@ -14,19 +14,18 @@
       "types": "./dist/rpc.d.ts",
       "import": "./dist/rpc.js"
     },
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "dist",
+    "gui",
     "README.md"
   ],
   "scripts": {
-    "build": "npm run build:server && npm run build:gui",
+    "build": "npm run build:server",
     "build:server": "tsc -p tsconfig.json",
-    "build:gui": "vite build",
-    "dev": "vite build --watch",
-    "dev:server": "tsc -p tsconfig.json --watch",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.gui.json",
+    "dev": "tsc -p tsconfig.json --watch",
+    "typecheck": "tsc -p tsconfig.json --noEmit && node --check gui/init.js",
     "test": "npm run build && node --test tests/*.test.mjs",
     "smoke": "node scripts/smoke.mjs",
     "smoke:stt": "npm run build:server && node scripts/transcribe-smoke.mjs"
@@ -42,17 +41,14 @@
   ],
   "license": "MIT",
   "engines": {
-    "opencode": "^2.3.0"
+    "opencode": "^2.6.3"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.3.0",
-    "@opencode/schema": "^2.3.0"
+    "@opencode/plugin": "^2.6.3",
+    "@opencode/schema": "^2.6.3"
   },
   "devDependencies": {
     "@types/node": "^24.10.0",
-    "solid-js": "^1.9.19",
-    "typescript": "^5.9.3",
-    "vite": "^7.3.8",
-    "vite-plugin-solid": "^2.11.12"
+    "typescript": "^5.9.3"
   }
 }

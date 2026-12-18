@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "voice"
+name = "Voice"
+version = "0.2.2"
+contract = "1.21"
+entry = "init.js"
+description = "Voice input, spoken replies, and hands-free conversation controls above the composer"
+capabilities = ["server-write", "microphone"]

@@ -98,6 +98,23 @@ export const Voice = Rpc.define({
         additionalProperties: false,
       },
     },
+    prompt: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          text: { type: "string" },
+        },
+        required: ["sessionID", "text"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {
     speech: {

@@ -50,7 +50,7 @@ interface VoiceSettings {
   speed: number;
 }
 
-const RUNTIME_VERSION = 4;
+const RUNTIME_VERSION = 5;
 
 interface VoiceRuntime {
   version: number;
@@ -468,6 +468,11 @@ export default Plugin.define({
           runtime.queue.stop();
           void requestStop(runtime.tempDir);
           return { stopped: true };
+        },
+        prompt: async (input) => {
+          const request = input as { sessionID: string; text: string };
+          await ctx.session.prompt({ sessionID: request.sessionID, text: request.text });
+          return { ok: true };
         },
       });
       runtime.emitSpeech = (state, text) => {
