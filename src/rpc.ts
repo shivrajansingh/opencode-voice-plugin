@@ -7,12 +7,13 @@ const status = {
     voice: { type: "string" },
     speed: { type: "number" },
     speaking: { type: "boolean" },
+    busy: { type: "boolean" },
     player: { type: "string" },
     modelReady: { type: "boolean" },
     model: { type: "string" },
     guiLoads: { type: "number" },
   },
-  required: ["enabled", "voice", "speed", "speaking", "player", "modelReady", "model", "guiLoads"],
+  required: ["enabled", "voice", "speed", "speaking", "busy", "player", "modelReady", "model", "guiLoads"],
   additionalProperties: false,
 } as const;
 

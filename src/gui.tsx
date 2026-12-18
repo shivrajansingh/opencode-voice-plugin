@@ -1,4 +1,4 @@
-import { createEffect, createSignal } from "solid-js";
+import { createEffect, createSignal, untrack } from "solid-js";
 import {
   Command,
   ComposerPill,
@@ -95,6 +95,9 @@ export default Plugin.define({
     let chunks: Blob[] = [];
     let recordedType = "audio/webm";
     let disposed = false;
+    let turnActive = false;
+    let turnToken = 0;
+    let scopeCheckTimer: number | undefined;
 
     const notify = (message: string, variant: "success" | "default" | "error" = "default") => {
       ctx.toast.show({ title: "Voice", description: message, variant, duration: 4000 });
@@ -111,14 +114,27 @@ export default Plugin.define({
       return conversation() && scope !== "" && projectKey() === scope;
     };
 
-    const maybeListen = () => {
-      if (disposed || !conversationActive()) return;
+    const projectMoved = (): boolean => {
+      const current = projectKey();
+      return current !== "" && current !== captureProject;
+    };
+
+    const maybeListen = (delayMs = 700) => {
+      if (disposed || !conversation()) return;
       window.setTimeout(() => {
-        if (disposed) return;
-        if (conversationActive() && !captureActive && mode() === "idle") {
-          void startListening("conversation");
+        if (disposed || !conversation()) return;
+        const scope = conversationProject();
+        if (!scope) return;
+        const current = projectKey();
+        if (current === "") {
+          maybeListen(500);
+          return;
         }
-      }, 400);
+        if (current !== scope) return;
+        if (turnActive || captureActive || starting() || recorder) return;
+        if (mode() !== "idle") return;
+        void startListening("conversation");
+      }, delayMs);
     };
 
     const startSilenceWatch = (media: MediaStream) => {
@@ -171,7 +187,7 @@ export default Plugin.define({
       const current = recorder;
       recorder = null;
       if (discardCapture || chunks.length === 0) {
-        setMode("idle");
+        if (mode() !== "speaking" && mode() !== "working") setMode("idle");
         maybeListen();
         return;
       }
@@ -194,7 +210,7 @@ export default Plugin.define({
       stream = null;
       void audioContext?.close().catch(() => {});
       audioContext = null;
-      if (discard) setMode("idle");
+      if (discard && mode() !== "speaking" && mode() !== "working") setMode("idle");
     }
 
     async function startListening(kind: CaptureKind = "conversation"): Promise<void> {
@@ -203,7 +219,8 @@ export default Plugin.define({
       if (mode() === "transcribing" || mode() === "speaking" || mode() === "working") return;
       const session = ctx.sessions.current();
       if (!session) {
-        notify("Open a session before using voice mode.", "default");
+        if (kind === "conversation") maybeListen(500);
+        else notify("Open a session before using voice mode.", "default");
         return;
       }
       captureKind = kind;
@@ -223,11 +240,23 @@ export default Plugin.define({
         }
         if (ctx.signal.aborted) return;
         if (busy) {
-          if (conversationActive()) {
-            window.setTimeout(() => {
-              if (conversationActive() && mode() === "idle") void startListening("conversation");
-            }, 1500);
-          }
+          if (kind === "conversation") maybeListen(1200);
+          return;
+        }
+        let speechActive = false;
+        try {
+          const value = (await withTimeout(
+            voice().status({ source: "check" }),
+            3000,
+          )) as { speaking: boolean; busy?: boolean };
+          speechActive = Boolean(value.speaking || value.busy);
+        } catch {
+          // Status is advisory; recording can still start if status is unavailable.
+        }
+        if (ctx.signal.aborted) return;
+        if (speechActive) {
+          if (kind === "conversation") maybeListen(800);
+          else notify("Wait until the spoken reply finishes.", "default");
           return;
         }
         try {
@@ -241,8 +270,14 @@ export default Plugin.define({
         const media = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
-        if (ctx.signal.aborted || (kind === "conversation" && !conversationActive())) {
+        if (
+          ctx.signal.aborted ||
+          mode() === "speaking" ||
+          mode() === "working" ||
+          (kind === "conversation" && !conversationActive())
+        ) {
           media.getTracks().forEach((track) => track.stop());
+          if (kind === "conversation") maybeListen(800);
           return;
         }
         stream = media;
@@ -286,7 +321,7 @@ export default Plugin.define({
         return;
       }
       if (captureKind === "conversation") {
-        if (captureProject !== projectKey()) {
+        if (projectMoved()) {
           setMode("idle");
           notify("Voice input was discarded because the project changed.", "default");
           return;
@@ -311,7 +346,7 @@ export default Plugin.define({
           return;
         }
         if (captureKind === "conversation") {
-          if (captureProject !== projectKey()) {
+          if (projectMoved()) {
             setMode("idle");
             notify("Voice input was discarded because the project changed.", "default");
             return;
@@ -334,32 +369,63 @@ export default Plugin.define({
         setMode("idle");
         setError(messageOf(cause));
         notify(`Transcription failed: ${messageOf(cause)}`, "error");
+        if (captureKind === "conversation" && conversation()) maybeListen(1500);
       }
     }
 
+    const endTurn = () => {
+      turnActive = false;
+      if (mode() === "working" || mode() === "speaking") setMode("idle");
+      if (conversation()) maybeListen();
+    };
+
     async function waitForTurn(session: NonNullable<ReturnType<typeof ctx.sessions.current>>) {
-      for (let attempt = 0; attempt < 300; attempt += 1) {
-        await delay(1000);
-        if (ctx.signal.aborted) return;
-        if (mode() !== "working" && mode() !== "speaking") return;
+      const token = turnToken;
+      let idleSince = 0;
+      for (let attempt = 0; attempt < 900; attempt += 1) {
+        await delay(500);
+        if (ctx.signal.aborted || token !== turnToken || !turnActive) return;
+        let info;
         try {
-          const info = await session.server.client.session.get({ sessionID: session.id });
-          const time = info.time;
-          if (time.idle && (time.idle ?? 0) > (time.busy ?? 0)) {
-            if (mode() === "working") {
-              setMode("idle");
-              maybeListen();
-            }
-            return;
-          }
+          info = await session.server.client.session.get({ sessionID: session.id });
         } catch {
           continue;
         }
+        const time = info.time;
+        const idle = Boolean(time.idle && (time.idle ?? 0) > (time.busy ?? 0));
+        if (!idle) {
+          idleSince = 0;
+          continue;
+        }
+        if (!idleSince) idleSince = Date.now();
+        let speaking = false;
+        let busy = false;
+        try {
+          const value = (await voice().status({ source: "turn" })) as {
+            speaking: boolean;
+            busy?: boolean;
+          };
+          speaking = Boolean(value.speaking);
+          busy = Boolean(value.busy);
+        } catch {
+          // Keep waiting for the reply to settle when status is unavailable.
+        }
+        if (speaking || busy) {
+          if (speaking && mode() !== "speaking") setMode("speaking");
+          idleSince = 0;
+          continue;
+        }
+        if (mode() === "speaking") {
+          endTurn();
+          return;
+        }
+        const settleMs = output() ? 2500 : 400;
+        if (Date.now() - idleSince >= settleMs) {
+          endTurn();
+          return;
+        }
       }
-      if (mode() === "working") {
-        setMode("idle");
-        maybeListen();
-      }
+      endTurn();
     }
 
     async function sendPrompt(text: string): Promise<void> {
@@ -367,25 +433,34 @@ export default Plugin.define({
       if (!session) {
         setMode("idle");
         notify("Open a session before using voice mode.", "default");
+        if (conversation()) maybeListen(500);
         return;
       }
+      turnToken += 1;
+      turnActive = true;
       setMode("working");
       try {
         await session.server.client.session.prompt({ sessionID: session.id, text });
         void waitForTurn(session);
       } catch (cause) {
+        turnActive = false;
         setMode("idle");
         notify(`Could not send the transcript: ${messageOf(cause)}`, "error");
       }
     }
 
     async function stopSpeaking(): Promise<void> {
+      const wasSpeaking = mode() === "speaking";
+      if (wasSpeaking) {
+        turnActive = false;
+        turnToken += 1;
+      }
       try {
         await voice().stop({});
       } catch {
         // Stop locally even if the server call fails.
       }
-      setMode("idle");
+      if (wasSpeaking && mode() === "speaking") setMode("idle");
       maybeListen();
     }
 
@@ -417,7 +492,12 @@ export default Plugin.define({
         setConversation(false);
         setConversationProject("");
         stopCapture(true);
-        if (speaking) void voice().stop({}).catch(() => {});
+        if (speaking) {
+          turnActive = false;
+          turnToken += 1;
+          void voice().stop({}).catch(() => {});
+          if (mode() === "speaking") setMode("idle");
+        }
         notify("Conversation mode off.", "default");
         return;
       }
@@ -444,18 +524,32 @@ export default Plugin.define({
     createEffect(() => {
       if (!conversation()) return;
       const scope = conversationProject();
+      if (!scope) return;
       const current = projectKey();
-      if (scope && current === scope) return;
-      setConversation(false);
-      setConversationProject("");
-      stopCapture(true);
-      void voice().stop({}).catch(() => {});
-      notify(
-        current
-          ? "Conversation mode stopped. It runs in one project at a time."
-          : "Conversation mode off.",
-        "default",
-      );
+      if (current === "") return;
+      if (current !== scope) {
+        if (scopeCheckTimer === undefined) {
+          scopeCheckTimer = window.setTimeout(() => {
+            scopeCheckTimer = undefined;
+            if (disposed || !conversation() || conversationProject() !== scope) return;
+            const latest = projectKey();
+            if (latest === "" || latest === scope) return;
+            setConversation(false);
+            setConversationProject("");
+            stopCapture(true);
+            void voice().stop({}).catch(() => {});
+            notify("Conversation mode stopped. It runs in one project at a time.", "default");
+          }, 600);
+        }
+        return;
+      }
+      if (scopeCheckTimer !== undefined) {
+        window.clearTimeout(scopeCheckTimer);
+        scopeCheckTimer = undefined;
+      }
+      untrack(() => {
+        if (!turnActive && !captureActive && !starting() && mode() === "idle") maybeListen(300);
+      });
     });
 
     async function toggleOutput(): Promise<void> {
@@ -468,6 +562,8 @@ export default Plugin.define({
         if (!result.enabled) {
           await voice().stop({}).catch(() => {});
           if (mode() === "speaking") {
+            turnActive = false;
+            turnToken += 1;
             setMode("idle");
             maybeListen();
           }
@@ -498,10 +594,18 @@ export default Plugin.define({
       unsubscribe = voice().events.on("speech", (event) => {
         const state = event.data.state;
         if (state === "speaking") {
+          if (captureActive) {
+            const kind = captureKind;
+            stopCapture(true);
+            if (kind === "dictation") {
+              notify("Recording stopped because a reply started speaking.", "default");
+            }
+          }
           setMode("speaking");
           return;
         }
-        if (state === "idle" && (mode() === "speaking" || mode() === "working")) {
+        if (state === "idle" && mode() === "speaking") {
+          turnActive = false;
           setMode("idle");
           maybeListen();
         }
@@ -513,7 +617,12 @@ export default Plugin.define({
     void voice()
       .status({ source: "gui" })
       .then((value) => {
-        const status = value as { enabled: boolean; modelReady: boolean; speaking: boolean };
+        const status = value as {
+          enabled: boolean;
+          modelReady: boolean;
+          speaking: boolean;
+          busy?: boolean;
+        };
         setOutput(status.enabled);
         if (status.speaking) setMode("speaking");
         if (!status.modelReady) {
@@ -535,8 +644,10 @@ export default Plugin.define({
       void voice()
         .status({ source: "poll" })
         .then((value) => {
-          const status = value as { speaking: boolean };
-          if (!status.speaking && mode() === "speaking") {
+          const status = value as { speaking: boolean; busy?: boolean };
+          const active = status.speaking || Boolean(status.busy);
+          if (!active && mode() === "speaking") {
+            turnActive = false;
             setMode("idle");
             maybeListen();
           } else if (status.speaking && mode() === "idle") {
@@ -715,6 +826,7 @@ export default Plugin.define({
       disposed = true;
       window.clearInterval(spinnerTimer);
       window.clearInterval(statusTimer);
+      if (scopeCheckTimer !== undefined) window.clearTimeout(scopeCheckTimer);
       unsubscribe();
       stopCapture(true);
     };

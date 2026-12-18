@@ -406,6 +406,7 @@ export default Plugin.define({
         voice: runtime.settings.voice,
         speed: runtime.settings.speed,
         speaking: runtime.queue.speaking,
+        busy: runtime.queue.busy,
         player: runtime.player.name,
         modelReady: whisper.ready,
         model: whisper.model,
