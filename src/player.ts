@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 interface Backend {
   name: string;
   command: string;
-  args(file: string): string[];
+  args(file: string, rate: number): string[];
 }
 
 function hasCommand(command: string): boolean {
@@ -25,18 +25,36 @@ function powershellArgs(file: string): string[] {
 function backendFor(name: string): Backend | undefined {
   switch (name) {
     case 'afplay':
-      return { name, command: 'afplay', args: (file) => [file] };
+      return {
+        name,
+        command: 'afplay',
+        args: (file, rate) =>
+          rate === 1 ? [file] : ['-r', String(rate), '-q', '1', file],
+      };
     case 'mpv':
       return {
         name,
         command: 'mpv',
-        args: (file) => ['--no-video', '--really-quiet', '--no-terminal', file],
+        args: (file, rate) => [
+          '--no-video',
+          '--really-quiet',
+          '--no-terminal',
+          ...(rate === 1 ? [] : [`--speed=${rate}`]),
+          file,
+        ],
       };
     case 'ffplay':
       return {
         name,
         command: 'ffplay',
-        args: (file) => ['-nodisp', '-autoexit', '-loglevel', 'quiet', file],
+        args: (file, rate) => [
+          '-nodisp',
+          '-autoexit',
+          '-loglevel',
+          'quiet',
+          ...(rate === 1 ? [] : ['-af', `atempo=${rate}`]),
+          file,
+        ],
       };
     case 'paplay':
       return { name, command: 'paplay', args: (file) => [file] };
@@ -48,7 +66,13 @@ function backendFor(name: string): Backend | undefined {
       return {
         name,
         command: 'cvlc',
-        args: (file) => ['--play-and-exit', '--intf', 'dummy', file],
+        args: (file, rate) => [
+          '--play-and-exit',
+          '--intf',
+          'dummy',
+          ...(rate === 1 ? [] : [`--rate=${rate}`]),
+          file,
+        ],
       };
     case 'powershell':
       return {
@@ -64,6 +88,7 @@ function backendFor(name: string): Backend | undefined {
 export interface PlayerConfig {
   player: string;
   playerArgs: string[];
+  rate?: number;
   debug?: (message: string) => void;
 }
 
@@ -119,9 +144,10 @@ export class AudioPlayer {
   async play(file: string): Promise<void> {
     const backend = this.backend;
     if (!backend) throw new Error('No audio player found. Set the "player" option to an installed command.');
+    const rate = this.config.rate ?? 1;
     const args = backend.name === 'powershell'
-      ? backend.args(file)
-      : [...this.config.playerArgs, ...backend.args(file)];
+      ? backend.args(file, rate)
+      : [...this.config.playerArgs, ...backend.args(file, rate)];
 
     this.debug?.(`playing with ${backend.name}`);
     await new Promise<void>((resolve, reject) => {

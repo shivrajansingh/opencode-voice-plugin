@@ -5,6 +5,11 @@ export interface VoicePluginOptions {
   model?: string;
   voice?: string;
   speed?: number;
+  playbackRate?: number;
+  orchestrator?: boolean;
+  orchestratorAgent?: string;
+  orchestratorTimeoutMs?: number;
+  clientPlayback?: boolean;
   speakOnIdle?: boolean;
   speakSubagents?: boolean;
   announceFinished?: boolean;
@@ -28,6 +33,11 @@ export interface ResolvedOptions {
   model: string;
   voice: string;
   speed: number;
+  playbackRate: number;
+  orchestrator: boolean;
+  orchestratorAgent: string;
+  orchestratorTimeoutMs: number;
+  clientPlayback: boolean;
   speakOnIdle: boolean;
   speakSubagents: boolean;
   announceFinished: boolean;
@@ -50,6 +60,11 @@ const DEFAULTS = {
   model: 'kokoro',
   voice: 'af_heart',
   speed: 1,
+  playbackRate: 1,
+  orchestrator: true,
+  orchestratorAgent: 'voice-orchestrator',
+  orchestratorTimeoutMs: 90_000,
+  clientPlayback: true,
   speakOnIdle: true,
   speakSubagents: false,
   announceFinished: false,
@@ -94,6 +109,13 @@ export function resolveOptions(raw: Readonly<Record<string, unknown>> = {}): Res
     model: asString(raw.model, DEFAULTS.model),
     voice: asString(raw.voice, DEFAULTS.voice),
     speed: asNumber(raw.speed, DEFAULTS.speed, 0.5, 2),
+    playbackRate: asNumber(raw.playbackRate, DEFAULTS.playbackRate, 0.5, 2.5),
+    orchestrator: asBoolean(raw.orchestrator, DEFAULTS.orchestrator),
+    orchestratorAgent: asString(raw.orchestratorAgent, DEFAULTS.orchestratorAgent),
+    orchestratorTimeoutMs: Math.round(
+      asNumber(raw.orchestratorTimeoutMs, DEFAULTS.orchestratorTimeoutMs, 10_000, 180_000),
+    ),
+    clientPlayback: asBoolean(raw.clientPlayback, DEFAULTS.clientPlayback),
     speakOnIdle: asBoolean(raw.speakOnIdle, DEFAULTS.speakOnIdle),
     speakSubagents: asBoolean(raw.speakSubagents, DEFAULTS.speakSubagents),
     announceFinished: asBoolean(raw.announceFinished, DEFAULTS.announceFinished),

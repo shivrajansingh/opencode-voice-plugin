@@ -15,6 +15,11 @@ hands-free conversation mode.
 
 ## Features
 
+- Voice orchestrator mode: conversation turns go to a dedicated OpenCode orchestrator agent that answers directly or delegates work to background plan/build subagent sessions, and reports back when tasks finish.
+- Background task control: the orchestrator can spawn tasks, revoke a running task, edit or steer a task's instructions, and answer a task's question.
+- Orchestrator grounding: the prompt requires the orchestrator to never guess and never claim work is done unless the task board or report proves it.
+- Barge-in: while an orchestrator reply plays in conversation mode, start speaking to stop the speaker immediately and record your interruption; clicking the Speaking pill or pressing the talk shortcut also stops playback at once.
+- Faster playback with `playbackRate` (for example `1.25`) on top of Kokoro's `speed` option.
 - Speaks the final assistant message whenever a session goes idle.
 - Speaks completed subagent replies only when `speakSubagents` is enabled.
 - Speaks each reply exactly once, even when OpenCode loads the plugin for more than one location.
@@ -48,6 +53,8 @@ hands-free conversation mode.
 ## Requirements
 
 - OpenCode 2.3 or newer. The floating controls and voice mode need the desktop app.
+- For orchestrator mode (on by default), an agent named `voice-orchestrator` in your
+  OpenCode configuration. See `examples/opencode.jsonc` for the required agent prompt.
 - A reachable Kokoro service. The default is `http://localhost:8880`. If the service
   is reachable from the internet, set `apiKey` and require it on the server, so only
   you can use it.
@@ -127,13 +134,42 @@ supported position.
 - **Long turns:** recording stops at two minutes as a safety limit, even if speech
   continues.
 - **Stop listening:** click the active icon or press the talk shortcut again.
-- **Stop speaking:** click the green **Speaking** button, or use the stop command
-  in the command palette. In conversation mode it stops the audio and starts
-  listening again.
+- **Stop speaking / barge-in:** in conversation mode, just start talking while the
+  orchestrator reply is playing. The speaker stops immediately and your interruption
+  is recorded. You can also click the green **Speaking** button, click the microphone
+  button, or press the talk shortcut; playback stops at once and listening resumes.
 - **Mic shortcut:** `Cmd/Ctrl+Shift+M`.
 
 The first microphone use asks macOS for permission. Allow OpenCode in
 **System Settings > Privacy & Security > Microphone**.
+
+## Voice orchestrator
+
+When `orchestrator` is enabled and the `voice-orchestrator` agent exists, each
+conversation-mode request runs in a short-lived OpenCode orchestrator session:
+
+1. The orchestrator receives the current `BACKGROUND TASKS` board, recent
+   conversation, and the user's request.
+2. It returns JSON with a natural spoken `reply` and optional `actions`:
+   - `spawn` (`agent`: `plan` or `build`, `title`, `prompt`) starts a background
+     OpenCode task session and returns immediately.
+   - `cancel` (`task_id`) revokes a task and interrupts its session.
+   - `edit` (`task_id`, `instruction`, optional `title`) steers a running task with
+     `delivery: "steer"` or resumes a finished one with new instructions.
+   - `answer` (`task_id`, `answer`) replies to a task that asked a question.
+3. Its short `reply` is spoken with Kokoro immediately, while tasks keep running.
+4. When a task finishes, the plugin sends `TASK COMPLETED` or `TASK FAILED` with the
+   report and board to a fresh orchestrator session, then speaks its natural summary.
+
+The orchestrator runs independently of background tasks, so while one task is
+running you can ask another question: it answers directly only when certain, and
+otherwise spawns another subagent. The shipped prompt forbids guessing and forbids
+claiming a task is complete unless the board says so.
+
+In conversation mode, orchestrator audio plays inside the OpenCode window. Starting
+to speak while it plays immediately pauses the speaker, cancels pending
+orchestrator/summary turns on the server, records your interruption from its onset,
+and sends the new request through the orchestrator.
 
 ## Options
 
@@ -144,7 +180,12 @@ The first microphone use asks macOS for permission. Allow OpenCode in
 | `apiKey` | string | unset | Optional bearer token sent to Kokoro. |
 | `model` | string | `kokoro` | Model name sent to `/v1/audio/speech`. |
 | `voice` | string | `af_heart` | Kokoro voice ID, for example `af_heart`, `af_bella`, or `am_adam`. |
-| `speed` | number | `1` | Speech speed, from `0.5` to `2`. |
+| `speed` | number | `1` | Kokoro speech speed sent to the TTS service, from `0.5` to `2`. |
+| `playbackRate` | number | `1` | Local playback rate for faster speech, from `0.5` to `2.5`. Use `1.25` for noticeably faster replies even when the Kokoro proxy ignores `speed`. |
+| `orchestrator` | boolean | `true` | Route conversation-mode turns through the voice orchestrator and background tasks. Falls back to normal prompts without the orchestrator agent. |
+| `orchestratorAgent` | string | `voice-orchestrator` | Agent ID used for orchestrator turns and task summaries. |
+| `orchestratorTimeoutMs` | number | `90000` | Maximum wait for an orchestrator reply before speaking an error. |
+| `clientPlayback` | boolean | `true` | Play orchestrator replies and task summaries in the OpenCode window with local Kokoro audio so barge-in can cancel the speaker instantly. Falls back to the server audio player when no window is connected. |
 | `speakOnIdle` | boolean | `true` | Speak the final assistant reply when a session becomes idle. |
 | `speakSubagents` | boolean | `false` | Speak final replies from child (subagent) sessions. Off by default. |
 | `announceFinished` | boolean | `false` | Say "Finished." when a parent session ends with no text. |

@@ -15,6 +15,11 @@ import { join } from 'node:path';
 import { Plugin } from '@opencode/plugin';
 import { synthesizeSpeech } from './kokoro.js';
 import { resolveOptions, type ResolvedOptions } from './options.js';
+import {
+  OrchestratorController,
+  type OrchestratorContext,
+  type OrchestratorSessionInfo,
+} from './orchestrator.js';
 import { AudioPlayer } from './player.js';
 import { SpeechQueue } from './queue.js';
 import { Voice } from './rpc.js';
@@ -50,7 +55,7 @@ interface VoiceSettings {
   speed: number;
 }
 
-const RUNTIME_VERSION = 4;
+const RUNTIME_VERSION = 9;
 
 interface VoiceRuntime {
   version: number;
@@ -58,6 +63,7 @@ interface VoiceRuntime {
   settings: VoiceSettings;
   player: AudioPlayer;
   queue: SpeechQueue;
+  orchestrator?: OrchestratorController;
   spoken: Set<string>;
   recentToolSpeech: Map<string, { text: string; at: number }>;
   debug: (text: string) => void;
@@ -65,6 +71,9 @@ interface VoiceRuntime {
   tempDir: string;
   explicit: boolean;
   emitSpeech?: (state: "speaking" | "idle", text?: string) => void;
+  emitSpeak?: (text: string, tag?: string) => void;
+  clientSpeaking?: boolean;
+  guiSeenAt?: number;
   silentSessions?: Map<string, number>;
   guiLoads?: number;
 }
@@ -318,6 +327,7 @@ async function createRuntime(
     player: new AudioPlayer({
       player: options.player,
       playerArgs: options.playerArgs,
+      rate: options.playbackRate,
       debug,
     }),
     spoken: new Set<string>(),
@@ -334,6 +344,29 @@ async function createRuntime(
     (error) => console.error(`[voice] speech failed: ${messageOf(error)}`),
     (state, text) => runtime.emitSpeech?.(state, text),
   );
+  runtime.orchestrator = new OrchestratorController(options, {
+    pushSpeech: (text, tag) => {
+      const clientTag =
+        tag === "orchestrator" || tag === "task-summary" || tag === "orchestrator-error";
+      if (clientTag) {
+        if (!runtime.settings.enabled) return;
+        if (
+          runtime.options.clientPlayback &&
+          runtime.guiSeenAt !== undefined &&
+          Date.now() - runtime.guiSeenAt < 15_000 &&
+          runtime.emitSpeak
+        ) {
+          const prepared = prepareForSpeech(text, runtime.options.maxChars);
+          if (!prepared) return;
+          runtime.emitSpeak(prepared, tag);
+          return;
+        }
+      }
+      runtime.queue.push(text, tag);
+    },
+    stopSpeech: () => runtime.queue.stop(),
+    debug: (text) => runtime.debug(text),
+  });
   await writeSettingsFile(tempDir, settings);
 
   if (!runtime.player.available) {
@@ -361,13 +394,22 @@ async function getRuntime(
     runtime = await globals.__opencodeVoicePluginRuntime;
   }
 
-  if (!runtime.explicit && explicit) {
+  if (explicit) {
+    const previous = runtime.options;
     runtime.options = options;
     runtime.explicit = true;
-    if (options.player !== 'auto' || options.playerArgs.length > 0) {
+    runtime.orchestrator?.setOptions(options);
+    if (
+      previous.player !== options.player ||
+      previous.playerArgs !== options.playerArgs ||
+      previous.playbackRate !== options.playbackRate ||
+      previous.player !== 'auto' ||
+      options.playerArgs.length > 0
+    ) {
       runtime.player = new AudioPlayer({
         player: options.player,
         playerArgs: options.playerArgs,
+        rate: options.playbackRate,
         debug: (message) => runtime.debug(message),
       });
     }
@@ -389,6 +431,10 @@ export default Plugin.define({
 
     runtime.debug(`setup in OpenCode ${ctx.app.version} at ${ctx.location.directory}`);
 
+    await runtime.orchestrator
+      ?.attach(ctx as unknown as OrchestratorContext)
+      .catch((error) => debug(`orchestrator attach failed: ${messageOf(error)}`));
+
     const persist = (): void => {
       void writeSettingsFile(runtime.tempDir, runtime.settings);
       void ctx.storage.set('settings', { ...runtime.settings }).catch(() => {});
@@ -401,12 +447,15 @@ export default Plugin.define({
         model: options.whisperModel,
         language: options.whisperLanguage,
       });
+      const orchestrator = Boolean(await runtime.orchestrator?.available().catch(() => false));
       return {
         enabled: runtime.settings.enabled,
         voice: runtime.settings.voice,
         speed: runtime.settings.speed,
-        speaking: runtime.queue.speaking,
-        busy: runtime.queue.busy,
+        speaking: runtime.queue.speaking || Boolean(runtime.clientSpeaking),
+        busy: runtime.queue.busy || Boolean(runtime.clientSpeaking),
+        orchestrator,
+        orchestrating: runtime.orchestrator?.busy ?? false,
         player: runtime.player.name,
         modelReady: whisper.ready,
         model: whisper.model,
@@ -435,6 +484,7 @@ export default Plugin.define({
         status: async (input) => {
           const request = input as { source?: string };
           if (request.source === "gui") runtime.guiLoads = (runtime.guiLoads ?? 0) + 1;
+          if (request.source?.startsWith("gui")) runtime.guiSeenAt = Date.now();
           return status();
         },
         configure: async (input) => {
@@ -465,13 +515,54 @@ export default Plugin.define({
           return { ok: true };
         },
         stop: async () => {
+          runtime.clientSpeaking = false;
+          runtime.orchestrator?.interrupt();
           runtime.queue.stop();
           void requestStop(runtime.tempDir);
           return { stopped: true };
         },
+        orchestrate: async (input) => {
+          const request = input as { sessionID: string; text: string };
+          const controller = runtime.orchestrator;
+          if (!controller) return { ok: false, error: "The orchestrator is not available." };
+          return controller.ask(ctx as unknown as OrchestratorContext, request.sessionID, request.text);
+        },
+        audio: async (input, callContext) => {
+          const request = input as { text: string };
+          const text = request.text.trim();
+          if (!text) throw new Error("No text to synthesize.");
+          const shared = await readSettingsFile(runtime.tempDir);
+          const voice = shared?.voice ?? runtime.settings.voice;
+          const speed =
+            typeof shared?.speed === 'number'
+              ? Math.min(2, Math.max(0.5, shared.speed))
+              : runtime.settings.speed;
+          const audio = await synthesizeSpeech(
+            text,
+            {
+              baseUrl: runtime.options.baseUrl,
+              apiKey: runtime.options.apiKey,
+              model: runtime.options.model,
+              voice,
+              speed,
+              timeoutMs: runtime.options.timeoutMs,
+            },
+            callContext.signal,
+            (message) => runtime.debug(message),
+          );
+          return { audio: audio.toString('base64'), rate: runtime.options.playbackRate };
+        },
+        playback: async (input) => {
+          const request = input as { state: string };
+          runtime.clientSpeaking = request.state === "speaking";
+          return { ok: true };
+        },
       });
       runtime.emitSpeech = (state, text) => {
         void registration.events.emit('speech', { state, text: text ?? '' }).catch(() => {});
+      };
+      runtime.emitSpeak = (text, tag) => {
+        void registration.events.emit('speak', { text, tag: tag ?? '' }).catch(() => {});
       };
       disposeRpc = () => registration.dispose();
       debug('registered the voice RPC');
@@ -485,6 +576,13 @@ export default Plugin.define({
       sessionID: string,
       background: readonly { kind: string }[],
     ): Promise<void> => {
+      const claimed = await runtime.orchestrator
+        ?.handleSessionFinished(sessionID)
+        .catch((error) => {
+          debug(`orchestrator idle handler failed: ${messageOf(error)}`);
+          return false;
+        });
+      if (claimed) return;
       mergeSettings(runtime.settings, await readSettingsFile(runtime.tempDir));
       if (!runtime.settings.enabled || !runtime.options.speakOnIdle) return;
       if (inFlight.has(sessionID)) {

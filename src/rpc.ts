@@ -8,12 +8,26 @@ const status = {
     speed: { type: "number" },
     speaking: { type: "boolean" },
     busy: { type: "boolean" },
+    orchestrator: { type: "boolean" },
+    orchestrating: { type: "boolean" },
     player: { type: "string" },
     modelReady: { type: "boolean" },
     model: { type: "string" },
     guiLoads: { type: "number" },
   },
-  required: ["enabled", "voice", "speed", "speaking", "busy", "player", "modelReady", "model", "guiLoads"],
+  required: [
+    "enabled",
+    "voice",
+    "speed",
+    "speaking",
+    "busy",
+    "orchestrator",
+    "orchestrating",
+    "player",
+    "modelReady",
+    "model",
+    "guiLoads",
+  ],
   additionalProperties: false,
 } as const;
 
@@ -98,6 +112,57 @@ export const Voice = Rpc.define({
         additionalProperties: false,
       },
     },
+    orchestrate: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          text: { type: "string" },
+        },
+        required: ["sessionID", "text"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          error: { type: "string" },
+        },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+    },
+    audio: {
+      input: {
+        type: "object",
+        properties: { text: { type: "string" } },
+        required: ["text"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          audio: { type: "string" },
+          rate: { type: "number" },
+        },
+        required: ["audio", "rate"],
+        additionalProperties: false,
+      },
+    },
+    playback: {
+      input: {
+        type: "object",
+        properties: { state: { type: "string" } },
+        required: ["state"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+        required: ["ok"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {
     speech: {
@@ -108,6 +173,17 @@ export const Voice = Rpc.define({
           text: { type: "string" },
         },
         required: ["state"],
+        additionalProperties: false,
+      },
+    },
+    speak: {
+      schema: {
+        type: "object",
+        properties: {
+          text: { type: "string" },
+          tag: { type: "string" },
+        },
+        required: ["text"],
         additionalProperties: false,
       },
     },

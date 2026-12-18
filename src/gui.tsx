@@ -74,6 +74,7 @@ export default Plugin.define({
     const [conversation, setConversation] = createSignal(false);
     const [conversationProject, setConversationProject] = createSignal("");
     const [output, setOutput] = createSignal(true);
+    const [orchestratorOn, setOrchestratorOn] = createSignal(false);
     const [outputBusy, setOutputBusy] = createSignal(false);
     const [heard, setHeard] = createSignal("");
     const [error, setError] = createSignal("");
@@ -98,6 +99,20 @@ export default Plugin.define({
     let turnActive = false;
     let turnToken = 0;
     let scopeCheckTimer: number | undefined;
+
+    let clientPlaying = false;
+    let clientToken = 0;
+    let clientQueue: Array<{ text: string; tag: string }> = [];
+    let clientAudio: HTMLAudioElement | null = null;
+    let clientAudioDone: (() => void) | null = null;
+    let clientObjectUrls: string[] = [];
+
+    let bargeActive = false;
+    let bargeStream: MediaStream | null = null;
+    let bargeRecorder: MediaRecorder | null = null;
+    let bargeChunks: Blob[] = [];
+    let bargeAudioContext: AudioContext | null = null;
+    let bargeTimer: number | undefined;
 
     const notify = (message: string, variant: "success" | "default" | "error" = "default") => {
       ctx.toast.show({ title: "Voice", description: message, variant, duration: 4000 });
@@ -137,7 +152,7 @@ export default Plugin.define({
       }, delayMs);
     };
 
-    const startSilenceWatch = (media: MediaStream) => {
+    const startSilenceWatch = (media: MediaStream, initiallyActive = false) => {
       const AudioCtor =
         window.AudioContext ??
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -148,8 +163,8 @@ export default Plugin.define({
       audioContext.createMediaStreamSource(media).connect(analyser);
       const data = new Uint8Array(analyser.fftSize);
       const startedAt = Date.now();
-      let speechStarted = false;
-      let speechStartedAt = 0;
+      let speechStarted = initiallyActive;
+      let speechStartedAt = initiallyActive ? startedAt : 0;
       let lastVoice = startedAt;
 
       silenceTimer = window.setInterval(() => {
@@ -163,7 +178,12 @@ export default Plugin.define({
         const rms = Math.sqrt(sum / data.length);
         const now = Date.now();
         if (rms > 0.02) {
-          if (!speechStarted) speechStartedAt = now;
+          if (!speechStarted) {
+            speechStartedAt = now;
+            if (conversationActive() && orchestratorOn()) {
+              void voice().stop({}).catch(() => {});
+            }
+          }
           speechStarted = true;
           lastVoice = now;
         }
@@ -428,6 +448,349 @@ export default Plugin.define({
       endTurn();
     }
 
+    function clientSpeechChunks(text: string): string[] {
+      const cleaned = text.replace(/\s+/g, " ").trim();
+      if (!cleaned) return [];
+      const sentences = cleaned.match(/[^.!?]+[.!?]+["')\]]*|[^.!?]+$/g) ?? [cleaned];
+      const chunks: string[] = [];
+      let current = "";
+      for (const raw of sentences) {
+        let sentence = raw.trim();
+        while (sentence.length > 240) {
+          if (current) {
+            chunks.push(current.trim());
+            current = "";
+          }
+          chunks.push(sentence.slice(0, 240).trim());
+          sentence = sentence.slice(240).trim();
+        }
+        if (!sentence) continue;
+        if ((current ? `${current} ${sentence}` : sentence).length > 240) {
+          if (current) chunks.push(current.trim());
+          current = sentence;
+        } else {
+          current = current ? `${current} ${sentence}` : sentence;
+        }
+      }
+      if (current.trim()) chunks.push(current.trim());
+      return chunks;
+    }
+
+    function revokeClientUrls(): void {
+      for (const url of clientObjectUrls) URL.revokeObjectURL(url);
+      clientObjectUrls = [];
+    }
+
+    async function fetchClientAudio(text: string): Promise<{ url: string; rate: number } | null> {
+      const response = (await voice().audio({ text })) as { audio: string; rate?: number };
+      if (!response?.audio) return null;
+      const binary = atob(response.audio);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+      const blob = new Blob([bytes], { type: "audio/wav" });
+      const url = URL.createObjectURL(blob);
+      clientObjectUrls.push(url);
+      const rate = typeof response.rate === "number" && response.rate > 0 ? response.rate : 1;
+      return { url, rate };
+    }
+
+    function detachBargeMonitor(): {
+      stream: MediaStream;
+      recorder: MediaRecorder;
+      chunks: Blob[];
+    } | null {
+      if (bargeTimer !== undefined) {
+        window.clearInterval(bargeTimer);
+        bargeTimer = undefined;
+      }
+      const stream = bargeStream;
+      const recorder = bargeRecorder;
+      const chunks = bargeChunks.slice();
+      bargeStream = null;
+      bargeRecorder = null;
+      bargeChunks = [];
+      bargeActive = false;
+      void bargeAudioContext?.close().catch(() => {});
+      bargeAudioContext = null;
+      if (!stream || !recorder) return null;
+      return { stream, recorder, chunks };
+    }
+
+    function stopBargeMonitor(): void {
+      const own = detachBargeMonitor();
+      if (!own) return;
+      own.recorder.ondataavailable = null;
+      own.recorder.onstop = null;
+      own.recorder.onerror = null;
+      if (own.recorder.state !== "inactive") {
+        try {
+          own.recorder.stop();
+        } catch {
+          // ignore
+        }
+      }
+      own.stream.getTracks().forEach((track) => track.stop());
+    }
+
+    function triggerBargeIn(token: number): void {
+      if (disposed || token !== clientToken) return;
+      const own = detachBargeMonitor();
+      clientToken += 1;
+      clientQueue.length = 0;
+      clientPlaying = false;
+      const audio = clientAudio;
+      clientAudio = null;
+      if (audio) {
+        try {
+          audio.pause();
+          audio.src = "";
+        } catch {
+          // ignore
+        }
+      }
+      const done = clientAudioDone;
+      clientAudioDone = null;
+      done?.();
+      revokeClientUrls();
+      void voice().playback({ state: "idle" }).catch(() => {});
+      void voice().stop({}).catch(() => {});
+      turnActive = false;
+      turnToken += 1;
+      if (!own) {
+        if (mode() === "speaking") setMode("idle");
+        maybeListen(200);
+        return;
+      }
+      if (!conversation() || projectKey() === "") {
+        stopBargeMonitor();
+        own.recorder.ondataavailable = null;
+        own.recorder.onstop = null;
+        own.recorder.onerror = null;
+        if (own.recorder.state !== "inactive") {
+          try {
+            own.recorder.stop();
+          } catch {
+            // ignore
+          }
+        }
+        own.stream.getTracks().forEach((track) => track.stop());
+        setMode("idle");
+        maybeListen(300);
+        return;
+      }
+      captureKind = "conversation";
+      captureActive = true;
+      captureProject = projectKey();
+      discardCapture = false;
+      stream = own.stream;
+      recorder = own.recorder;
+      chunks = own.chunks.slice(-2);
+      recordedType = own.recorder.mimeType || "audio/webm";
+      own.recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+      };
+      own.recorder.onstop = () => void finishCapture();
+      own.recorder.onerror = () => {
+        notify("Recording failed.", "error");
+        stopCapture(true);
+      };
+      setMode("listening");
+      startSilenceWatch(own.stream, true);
+    }
+
+    function startBargeMonitor(token: number): void {
+      if (
+        disposed ||
+        bargeActive ||
+        !conversationActive() ||
+        !output() ||
+        mode() !== "speaking" ||
+        !navigator.mediaDevices?.getUserMedia
+      ) {
+        return;
+      }
+      const AudioCtor =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) return;
+      void (async () => {
+        try {
+          const media = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+          });
+          if (
+            disposed ||
+            token !== clientToken ||
+            bargeActive ||
+            !conversationActive() ||
+            !output() ||
+            mode() !== "speaking"
+          ) {
+            media.getTracks().forEach((track) => track.stop());
+            return;
+          }
+          bargeActive = true;
+          bargeStream = media;
+          const context = new AudioCtor();
+          bargeAudioContext = context;
+          const analyser = context.createAnalyser();
+          analyser.fftSize = 1024;
+          context.createMediaStreamSource(media).connect(analyser);
+          const data = new Uint8Array(analyser.fftSize);
+          const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+            ? "audio/webm;codecs=opus"
+            : "audio/webm";
+          const recorder = new MediaRecorder(media, mime ? { mimeType: mime } : undefined);
+          bargeRecorder = recorder;
+          bargeChunks = [];
+          recorder.ondataavailable = (event) => {
+            if (event.data.size > 0) {
+              bargeChunks.push(event.data);
+              if (bargeChunks.length > 4) bargeChunks.shift();
+            }
+          };
+          recorder.start(200);
+          const startedAt = Date.now();
+          let loudFrames = 0;
+          let calibrated = false;
+          let baselinePeak = 0;
+          let threshold = 0.04;
+          bargeTimer = window.setInterval(() => {
+            if (!bargeActive) return;
+            analyser.getByteTimeDomainData(data);
+            let sum = 0;
+            for (const value of data) {
+              const sample = (value - 128) / 128;
+              sum += sample * sample;
+            }
+            const rms = Math.sqrt(sum / data.length);
+            if (!calibrated) {
+              baselinePeak = Math.max(baselinePeak, rms);
+              if (Date.now() - startedAt > 550) {
+                calibrated = true;
+                threshold = Math.max(0.04, Math.min(0.22, baselinePeak * 1.8));
+              }
+              return;
+            }
+            if (rms > threshold) loudFrames += 1;
+            else loudFrames = Math.max(0, loudFrames - 1);
+            if (loudFrames >= 3) triggerBargeIn(token);
+          }, 90);
+        } catch {
+          // Barge-in monitoring is optional; keep playback working without it.
+        }
+      })();
+    }
+
+    function playClientAudio(entry: { url: string; rate: number }, token: number): Promise<void> {
+      return new Promise((resolve) => {
+        if (token !== clientToken) {
+          resolve();
+          return;
+        }
+        const audio = new Audio(entry.url);
+        audio.preservesPitch = true;
+        try {
+          audio.playbackRate = entry.rate;
+        } catch {
+          // ignore
+        }
+        clientAudio = audio;
+        const finish = () => {
+          if (clientAudio === audio) {
+            clientAudio = null;
+            clientAudioDone = null;
+          }
+          resolve();
+        };
+        clientAudioDone = finish;
+        audio.onended = finish;
+        audio.onerror = finish;
+        if (conversationActive() && output()) startBargeMonitor(token);
+        void audio.play().catch(finish);
+      });
+    }
+
+    function finishClientSpeech(token: number): void {
+      if (token !== clientToken) return;
+      stopBargeMonitor();
+      clientPlaying = false;
+      clientAudio = null;
+      clientAudioDone = null;
+      revokeClientUrls();
+      void voice().playback({ state: "idle" }).catch(() => {});
+      if (disposed) return;
+      if (mode() === "speaking") {
+        turnActive = false;
+        setMode("idle");
+        if (conversation()) maybeListen();
+      }
+    }
+
+    async function runClientSpeech(): Promise<void> {
+      if (clientPlaying) return;
+      clientPlaying = true;
+      const token = ++clientToken;
+      setMode("speaking");
+      void voice().playback({ state: "speaking" }).catch(() => {});
+      try {
+        while (token === clientToken && clientQueue.length > 0 && !disposed) {
+          const item = clientQueue.shift();
+          if (!item) break;
+          const chunks = clientSpeechChunks(item.text);
+          if (chunks.length === 0) continue;
+          let pending: Promise<{ url: string; rate: number } | null> = fetchClientAudio(
+            chunks[0] ?? "",
+          ).catch(() => null);
+          for (let index = 0; index < chunks.length; index += 1) {
+            if (token !== clientToken) return;
+            const entry = await pending;
+            if (token !== clientToken) return;
+            const nextChunk = chunks[index + 1];
+            if (!entry) {
+              pending = nextChunk
+                ? fetchClientAudio(nextChunk).catch(() => null)
+                : Promise.resolve(null);
+              continue;
+            }
+            pending = nextChunk
+              ? fetchClientAudio(nextChunk).catch(() => null)
+              : Promise.resolve(null);
+            await playClientAudio(entry, token);
+            if (token !== clientToken) return;
+          }
+        }
+      } finally {
+        if (token === clientToken) finishClientSpeech(token);
+      }
+    }
+
+    function cancelClientSpeech(): void {
+      if (!clientPlaying && !clientAudio && clientQueue.length === 0) {
+        stopBargeMonitor();
+        return;
+      }
+      clientToken += 1;
+      clientQueue.length = 0;
+      clientPlaying = false;
+      stopBargeMonitor();
+      const audio = clientAudio;
+      clientAudio = null;
+      if (audio) {
+        try {
+          audio.pause();
+          audio.src = "";
+        } catch {
+          // ignore
+        }
+      }
+      const done = clientAudioDone;
+      clientAudioDone = null;
+      done?.();
+      revokeClientUrls();
+      void voice().playback({ state: "idle" }).catch(() => {});
+    }
+
     async function sendPrompt(text: string): Promise<void> {
       const session = ctx.sessions.current();
       if (!session) {
@@ -439,6 +802,24 @@ export default Plugin.define({
       turnToken += 1;
       turnActive = true;
       setMode("working");
+      if (orchestratorOn()) {
+        try {
+          const result = (await voice().orchestrate({ sessionID: session.id, text })) as {
+            ok: boolean;
+            error?: string;
+          };
+          if (!result.ok) throw new Error(result.error ?? "The orchestrator is unavailable.");
+          turnActive = false;
+          if (mode() === "working") setMode("idle");
+          if (conversation()) maybeListen(150);
+        } catch (cause) {
+          turnActive = false;
+          setMode("idle");
+          notify(`Could not reach the orchestrator: ${messageOf(cause)}`, "error");
+          if (conversation()) maybeListen(1200);
+        }
+        return;
+      }
       try {
         await session.server.client.session.prompt({ sessionID: session.id, text });
         void waitForTurn(session);
@@ -450,7 +831,8 @@ export default Plugin.define({
     }
 
     async function stopSpeaking(): Promise<void> {
-      const wasSpeaking = mode() === "speaking";
+      const wasSpeaking = mode() === "speaking" || clientPlaying;
+      cancelClientSpeech();
       if (wasSpeaking) {
         turnActive = false;
         turnToken += 1;
@@ -460,8 +842,22 @@ export default Plugin.define({
       } catch {
         // Stop locally even if the server call fails.
       }
-      if (wasSpeaking && mode() === "speaking") setMode("idle");
-      maybeListen();
+      if (wasSpeaking && (mode() === "speaking" || mode() === "working")) setMode("idle");
+      maybeListen(200);
+    }
+
+    async function interruptForDictation(): Promise<void> {
+      cancelClientSpeech();
+      turnActive = false;
+      turnToken += 1;
+      try {
+        await voice().stop({});
+      } catch {
+        // Stop locally even if the server call fails.
+      }
+      if (mode() === "speaking" || mode() === "working") setMode("idle");
+      await delay(120);
+      if (!disposed) void startListening("dictation");
     }
 
     function toggleMic(): void {
@@ -475,8 +871,8 @@ export default Plugin.define({
         }
         return;
       }
-      if (mode() === "speaking") {
-        void stopSpeaking();
+      if (mode() === "speaking" || mode() === "working") {
+        void interruptForDictation();
         return;
       }
       setConversation(false);
@@ -488,7 +884,8 @@ export default Plugin.define({
       const scope = projectKey();
       const activeHere = conversation() && scope !== "" && conversationProject() === scope;
       if (activeHere) {
-        const speaking = mode() === "speaking";
+        const speaking = mode() === "speaking" || clientPlaying;
+        cancelClientSpeech();
         setConversation(false);
         setConversationProject("");
         stopCapture(true);
@@ -506,6 +903,7 @@ export default Plugin.define({
         return;
       }
       if (conversation()) {
+        cancelClientSpeech();
         void voice().stop({}).catch(() => {});
         stopCapture(true);
       }
@@ -534,10 +932,14 @@ export default Plugin.define({
             if (disposed || !conversation() || conversationProject() !== scope) return;
             const latest = projectKey();
             if (latest === "" || latest === scope) return;
+            cancelClientSpeech();
             setConversation(false);
             setConversationProject("");
             stopCapture(true);
+            turnActive = false;
+            turnToken += 1;
             void voice().stop({}).catch(() => {});
+            if (mode() === "speaking" || mode() === "working") setMode("idle");
             notify("Conversation mode stopped. It runs in one project at a time.", "default");
           }, 600);
         }
@@ -560,8 +962,9 @@ export default Plugin.define({
         const result = (await voice().configure({ enabled: next })) as { enabled: boolean };
         setOutput(result.enabled);
         if (!result.enabled) {
+          cancelClientSpeech();
           await voice().stop({}).catch(() => {});
-          if (mode() === "speaking") {
+          if (mode() === "speaking" || mode() === "working") {
             turnActive = false;
             turnToken += 1;
             setMode("idle");
@@ -590,8 +993,10 @@ export default Plugin.define({
     }
 
     let unsubscribe = () => {};
+    let unsubscribeSpeak = () => {};
     try {
       unsubscribe = voice().events.on("speech", (event) => {
+        if (clientPlaying) return;
         const state = event.data.state;
         if (state === "speaking") {
           if (captureActive) {
@@ -610,6 +1015,21 @@ export default Plugin.define({
           maybeListen();
         }
       });
+      unsubscribeSpeak = voice().events.on("speak", (event) => {
+        const data = event.data as { text?: string; tag?: string };
+        const text = typeof data.text === "string" ? data.text.trim() : "";
+        if (!text || !output()) return;
+        if (captureActive) {
+          const kind = captureKind;
+          stopCapture(true);
+          if (kind === "dictation") {
+            notify("Recording stopped because a reply started speaking.", "default");
+          }
+        }
+        clientQueue.push({ text, tag: data.tag ?? "" });
+        if (!clientPlaying) void runClientSpeech();
+        else setMode("speaking");
+      });
     } catch {
       notify("Live speech status is unavailable.", "default");
     }
@@ -622,8 +1042,10 @@ export default Plugin.define({
           modelReady: boolean;
           speaking: boolean;
           busy?: boolean;
+          orchestrator?: boolean;
         };
         setOutput(status.enabled);
+        if (typeof status.orchestrator === "boolean") setOrchestratorOn(status.orchestrator);
         if (status.speaking) setMode("speaking");
         if (!status.modelReady) {
           notify("Local transcription is not ready. Check the Whisper model.", "default");
@@ -642,9 +1064,11 @@ export default Plugin.define({
       const current = mode();
       if (current !== "idle" && current !== "speaking") return;
       void voice()
-        .status({ source: "poll" })
+        .status({ source: "gui-poll" })
         .then((value) => {
-          const status = value as { speaking: boolean; busy?: boolean };
+          const status = value as { speaking: boolean; busy?: boolean; orchestrator?: boolean };
+          if (typeof status.orchestrator === "boolean") setOrchestratorOn(status.orchestrator);
+          if (clientPlaying || bargeActive) return;
           const active = status.speaking || Boolean(status.busy);
           if (!active && mode() === "speaking") {
             turnActive = false;
@@ -827,7 +1251,9 @@ export default Plugin.define({
       window.clearInterval(spinnerTimer);
       window.clearInterval(statusTimer);
       if (scopeCheckTimer !== undefined) window.clearTimeout(scopeCheckTimer);
+      cancelClientSpeech();
       unsubscribe();
+      unsubscribeSpeak();
       stopCapture(true);
     };
   },
