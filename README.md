@@ -18,7 +18,6 @@ waveform pill for hands-free conversation mode.
 - Voice orchestrator mode: conversation turns go to a dedicated OpenCode orchestrator agent that answers directly or delegates work to background plan/build subagent sessions, and reports back when tasks finish.
 - Background task control: the orchestrator can spawn tasks, revoke a running task, edit or steer a task's instructions, and answer a task's question.
 - Orchestrator grounding: the prompt requires the orchestrator to never guess and never claim work is done unless the task board or report proves it.
-- Barge-in: while an orchestrator reply plays in conversation mode, start speaking to stop the speaker immediately and record your interruption; clicking the Speaking pill or pressing the talk shortcut also stops playback at once.
 - Faster playback with `playbackRate` (for example `1.25`) on top of Kokoro's `speed` option.
 - Speaks the final assistant message whenever a session goes idle.
 - Speaks completed subagent replies only when `speakSubagents` is enabled.
@@ -141,10 +140,10 @@ supported position.
 - **Long turns:** recording stops at two minutes as a safety limit, even if speech
   continues.
 - **Stop listening:** click the active icon or press the talk shortcut again.
-- **Stop speaking / barge-in:** in conversation mode, just start talking while the
-  orchestrator reply is playing. The speaker stops immediately and your interruption
-  is recorded. You can also click the green **Speaking** button, click the microphone
-  button, or press the talk shortcut; playback stops at once and listening resumes.
+- **Stop speaking:** while a reply is playing, click the green **Speaking** button,
+  click the microphone button, or press the talk shortcut. Playback stops at once.
+  Automatic interruption by microphone level is intentionally off, so background noise
+  cannot stop replies.
 - **Mic shortcut:** `Cmd/Ctrl+Shift+M`.
 
 The first microphone use asks macOS for permission. Allow OpenCode in
@@ -173,11 +172,11 @@ running you can ask another question: it answers directly only when certain, and
 otherwise spawns another subagent. The shipped prompt forbids guessing and forbids
 claiming a task is complete unless the board says so.
 
-In conversation mode, starting to speak while an orchestrator reply plays stops the
-speaker, cancels pending orchestrator/summary turns on the server, keeps the start of
-your interruption, and sends the new request through the orchestrator. When
-`playbackRate` is `1` and `clientPlayback` is on, the reply plays inside the OpenCode
-window; for other rates the server player handles playback at the requested rate.
+In conversation mode, click the **Speaking** pill, click the microphone pill, or press
+the talk shortcut to stop a reply and take the next turn. Automatic microphone
+interruption is off so background noise cannot cut replies short. When `playbackRate`
+is `1` and `clientPlayback` is on, the reply plays inside the OpenCode window; for
+other rates the server player handles playback at the requested rate.
 
 ## Options
 
@@ -193,7 +192,7 @@ window; for other rates the server player handles playback at the requested rate
 | `orchestrator` | boolean | `true` | Route conversation-mode turns through the voice orchestrator and background tasks. Falls back to normal prompts without the orchestrator agent. |
 | `orchestratorAgent` | string | `voice-orchestrator` | Agent ID used for orchestrator turns and task summaries. |
 | `orchestratorTimeoutMs` | number | `90000` | Maximum wait for an orchestrator reply before speaking an error. |
-| `clientPlayback` | boolean | `true` | Play orchestrator replies and task summaries in the OpenCode window with local Kokoro audio when `playbackRate` is `1`, so barge-in can cancel the speaker instantly. Other playback rates use the server audio player, as does a disconnected window. |
+| `clientPlayback` | boolean | `true` | Play orchestrator replies and task summaries in the OpenCode window with local Kokoro audio when `playbackRate` is `1`. Other playback rates use the server audio player, as does a disconnected window. |
 | `speakOnIdle` | boolean | `true` | Speak the final assistant reply when a session becomes idle. |
 | `speakSubagents` | boolean | `false` | Speak final replies from child (subagent) sessions. Off by default. |
 | `announceFinished` | boolean | `false` | Say "Finished." when a parent session ends with no text. |
@@ -263,8 +262,9 @@ PCM, wraps it as WAV, sends the audio to the server over the typed RPC, and eith
 inserts the transcript or sends it as the next prompt. The server emits `speaking` and
 `idle` RPC events, which drive the pills and the conversation loop, and `speak` events
 for window playback when the playback rate is `1`. Dictation mode tells the server to
-keep the next reply silent. While a reply plays in conversation mode, the GUI monitors
-the microphone level for barge-in and stops playback when you start speaking.
+keep the next reply silent. The microphone is not monitored during playback, so noise
+cannot interrupt replies; use the Speaking pill, microphone pill, or talk shortcut to
+stop playback manually.
 
 OpenCode can load a local plugin for both the project and its `.opencode`
 directory. The plugin shares one runtime and one speech queue across those

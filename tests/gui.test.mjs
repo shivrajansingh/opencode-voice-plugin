@@ -389,7 +389,7 @@ test('dictates audio, sends wav to transcribe, and inserts text', async (t) => {
   h.dispose();
 });
 
-test('conversation mode listens and stops speaking', async (t) => {
+test('conversation mode listens and speaking does not start a monitor capture', async (t) => {
   const h = createHarness();
   t.after(() => h.dispose());
   await wait();
@@ -403,6 +403,7 @@ test('conversation mode listens and stops speaking', async (t) => {
   h.emit('rpc.opencode-voice-plugin.speech', { state: 'speaking' });
   await wait();
   assert.equal(h.label('conversation'), 'Speaking');
+  assert.equal(h.audioHandles.length, 1);
   assert.equal(h.label('output'), 'Voice on');
 
   h.clickPill('conversation');
@@ -410,26 +411,16 @@ test('conversation mode listens and stops speaking', async (t) => {
   assert.equal(h.state.speaking, false);
   assert.ok(h.rpcCalls.some((call) => call.method === 'stop'));
   assert.equal(h.label('conversation'), 'Conversation');
-  assert.deepEqual(h.taskErrors, []);
-  h.dispose();
-});
 
-test('barge monitor starts while speaking and cancels when speech ends', async (t) => {
-  const h = createHarness();
-  t.after(() => h.dispose());
-  await wait();
-  h.clickPill('conversation');
-  await wait();
-  const captureCount = h.audioHandles.length;
+  h.state.speaking = true;
   h.emit('rpc.opencode-voice-plugin.speech', { state: 'speaking' });
   await wait();
   assert.equal(h.label('conversation'), 'Speaking');
-  assert.equal(h.audioHandles.length, captureCount + 1);
-  assert.equal(h.audioHandles.at(-1).opts.maxSeconds, 300);
+  assert.equal(h.audioHandles.length, 1);
   h.emit('rpc.opencode-voice-plugin.speech', { state: 'idle' });
   await wait();
-  assert.equal(h.audioHandles.at(-1).cancelled, true);
   assert.equal(h.label('conversation'), 'Conversation');
+  assert.equal(h.audioHandles.length, 1);
   assert.deepEqual(h.taskErrors, []);
   h.dispose();
 });

@@ -7,7 +7,6 @@ const SILENCE_MS = 5000;
 const MAX_CAPTURE_MS = 120000;
 const SAMPLE_RATE = 16000;
 const CHANNELS = 1;
-const BARGE_TAIL_SECONDS = 1.5;
 
 const NOISE_WORD = /^(music|applause|laughter|noise|silence|inaudible|sound|sounds|beep|beeping)$/i;
 const HALLUCINATION = /^(thank you for watching|thanks for watching|please subscribe.*|subtitles? by .*)$/i;
@@ -152,16 +151,13 @@ function writeU32(target, offset, value) {
   target[offset + 3] = (value >>> 24) & 255;
 }
 
-function buildWavFromPcm(prefix, body) {
-  const head = asBytes(prefix);
+function buildWavFromPcm(body) {
   const tail = asBytes(body);
-  const prefixLen = head ? head.length - (head.length % 2) : 0;
   const bodyLen = tail ? tail.length - (tail.length % 2) : 0;
-  const dataLen = prefixLen + bodyLen;
-  if (dataLen <= 0) return null;
-  const out = new Uint8Array(44 + dataLen);
+  if (bodyLen <= 0) return null;
+  const out = new Uint8Array(44 + bodyLen);
   writeAscii(out, 0, "RIFF");
-  writeU32(out, 4, 36 + dataLen);
+  writeU32(out, 4, 36 + bodyLen);
   writeAscii(out, 8, "WAVE");
   writeAscii(out, 12, "fmt ");
   writeU32(out, 16, 16);
@@ -172,25 +168,8 @@ function buildWavFromPcm(prefix, body) {
   writeU16(out, 32, CHANNELS * 2);
   writeU16(out, 34, 16);
   writeAscii(out, 36, "data");
-  writeU32(out, 40, dataLen);
-  let position = 44;
-  for (let index = 0; index < prefixLen; index += 1) out[position + index] = head[index];
-  position += prefixLen;
-  for (let index = 0; index < bodyLen; index += 1) out[position + index] = tail[index];
-  return out;
-}
-
-function tailPcm(bytes, seconds) {
-  const source = asBytes(bytes);
-  if (!source || source.length < 2) return null;
-  const aligned = source.length - (source.length % 2);
-  const maxBytes = Math.floor(seconds * SAMPLE_RATE * CHANNELS * 2);
-  const usableMax = maxBytes - (maxBytes % 2);
-  const length = Math.min(aligned, usableMax);
-  if (length <= 0) return null;
-  const out = new Uint8Array(length);
-  const start = aligned - length;
-  for (let index = 0; index < length; index += 1) out[index] = source[start + index];
+  writeU32(out, 40, bodyLen);
+  for (let index = 0; index < bodyLen; index += 1) out[44 + index] = tail[index];
   return out;
 }
 
@@ -290,7 +269,6 @@ module.exports = plugin.defineWindow((ctx) => {
   let capSilenceTimer = 0;
   let capStopping = false;
   let capDiscard = false;
-  let capPrefix = null;
   let capStartedAt = 0;
   let capSpeechStarted = false;
   let capSpeechStartedAt = 0;
@@ -304,21 +282,6 @@ module.exports = plugin.defineWindow((ctx) => {
   let clientToken = 0;
   let clientQueue = [];
   let clientAudioDone = null;
-
-  let bargeGen = 0;
-  let bargeStarting = false;
-  let bargeActive = false;
-  let bargeTransition = false;
-  let bargeHandle = null;
-  let bargeLevelConn = null;
-  let bargeTimer = 0;
-  let bargeLevel = 0;
-  let bargeLevelAt = 0;
-  let bargeStartedAt = 0;
-  let bargeCalibrated = false;
-  let bargeBaselinePeak = 0;
-  let bargeThreshold = 0.04;
-  let bargeLoudFrames = 0;
 
   let turnActive = false;
   let turnToken = 0;
@@ -419,7 +382,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (listenTimer) clearTimeout(listenTimer);
     listenTimer = setTimeout(() => {
       listenTimer = 0;
-      if (disposed || !conversation || bargeTransition) return;
+      if (disposed || !conversation) return;
       const scope = conversationProject;
       if (!scope) return;
       const key = projectKey(currentSession());
@@ -428,7 +391,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return;
       }
       if (key !== scope) return;
-      if (turnActive || captureActive || capStopping || starting || bargeActive || bargeStarting) return;
+      if (turnActive || captureActive || capStopping || starting) return;
       if (mode !== "idle") return;
       task.spawn(() => startListening("conversation"));
     }, wait);
@@ -447,7 +410,6 @@ module.exports = plugin.defineWindow((ctx) => {
         if (disposed || !conversation || conversationProject !== scope) return;
         const latest = projectKey(currentSession());
         if (latest === "" || latest === scope) return;
-        stopBargeMonitor();
         cancelClientSpeech();
         conversation = false;
         conversationProject = "";
@@ -465,16 +427,7 @@ module.exports = plugin.defineWindow((ctx) => {
       clearTimeout(scopeCheckTimer);
       scopeCheckTimer = 0;
     }
-    if (
-      !turnActive &&
-      !captureActive &&
-      !capStopping &&
-      !starting &&
-      !bargeActive &&
-      !bargeStarting &&
-      !bargeTransition &&
-      mode === "idle"
-    ) {
+    if (!turnActive && !captureActive && !capStopping && !starting && mode === "idle") {
       maybeListen(300);
     }
   }
@@ -515,20 +468,19 @@ module.exports = plugin.defineWindow((ctx) => {
     if (now - capSpeechStartedAt > MAX_CAPTURE_MS) void stopCapture(false);
   }
 
-  function activateCapture(handle, kind, prefix, initiallyActive, sessionSnapshot) {
+  function activateCapture(handle, kind, sessionSnapshot) {
     capHandle = handle;
     capKind = kind;
     const session = sessionSnapshot || currentSession();
     capProject = projectKey(session);
     capServerId = session && session.serverId ? session.serverId : "";
     capDirectory = session && session.directory ? session.directory : "";
-    capPrefix = prefix || null;
     capDiscard = false;
     capStopping = false;
     captureActive = true;
     capStartedAt = Date.now();
-    capSpeechStarted = !!initiallyActive;
-    capSpeechStartedAt = initiallyActive ? capStartedAt : 0;
+    capSpeechStarted = false;
+    capSpeechStartedAt = 0;
     capLastVoiceAt = capStartedAt;
     capLevel = 0;
     capLevelAt = 0;
@@ -574,8 +526,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const kind = capKind;
     const project = capProject;
     const route = { serverId: capServerId, directory: capDirectory };
-    const prefix = capPrefix;
-    capPrefix = null;
     if (discardNow) {
       capDiscard = false;
       if (handle) {
@@ -604,7 +554,7 @@ module.exports = plugin.defineWindow((ctx) => {
       maybeListen();
       return;
     }
-    const wav = buildWavFromPcm(prefix, bytes);
+    const wav = buildWavFromPcm(bytes);
     if (!wav) {
       setMode("idle");
       maybeListen();
@@ -724,7 +674,6 @@ module.exports = plugin.defineWindow((ctx) => {
       if (speaking || serverBusy) {
         if (speaking && mode !== "speaking") {
           setMode("speaking");
-          startBargeMonitor();
         }
         idleSince = 0;
         continue;
@@ -815,7 +764,6 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function finishClientSpeech(token) {
     if (token !== clientToken) return;
-    stopBargeMonitor();
     clientPlaying = false;
     clientAudioDone = null;
     void rpc("playback", { state: "idle" }, currentSession()).catch(() => {});
@@ -833,7 +781,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const token = ++clientToken;
     setMode("speaking");
     void rpc("playback", { state: "speaking" }, currentSession()).catch(() => {});
-    startBargeMonitor();
     try {
       while (token === clientToken && clientQueue.length > 0 && !disposed) {
         const item = clientQueue.shift();
@@ -862,14 +809,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
   function cancelClientSpeech() {
     const active = clientPlaying || clientAudioDone !== null || clientQueue.length > 0;
-    if (!active) {
-      stopBargeMonitor();
-      return;
-    }
+    if (!active) return;
     clientToken += 1;
     clientQueue.length = 0;
     clientPlaying = false;
-    stopBargeMonitor();
     try {
       Audio.Stop();
     } catch {}
@@ -877,214 +820,6 @@ module.exports = plugin.defineWindow((ctx) => {
     clientAudioDone = null;
     if (done) done();
     void rpc("playback", { state: "idle" }, currentSession()).catch(() => {});
-  }
-
-  function stopBargeMonitor() {
-    bargeGen += 1;
-    bargeStarting = false;
-    if (bargeTimer) {
-      clearInterval(bargeTimer);
-      bargeTimer = 0;
-    }
-    if (bargeLevelConn) {
-      try {
-        bargeLevelConn.Disconnect();
-      } catch {}
-      bargeLevelConn = null;
-    }
-    const handle = bargeHandle;
-    bargeHandle = null;
-    bargeActive = false;
-    bargeCalibrated = false;
-    if (handle) {
-      try {
-        handle.Cancel();
-      } catch {}
-    }
-  }
-
-  function detachBargeHandle() {
-    bargeGen += 1;
-    bargeStarting = false;
-    if (bargeTimer) {
-      clearInterval(bargeTimer);
-      bargeTimer = 0;
-    }
-    if (bargeLevelConn) {
-      try {
-        bargeLevelConn.Disconnect();
-      } catch {}
-      bargeLevelConn = null;
-    }
-    const handle = bargeHandle;
-    bargeHandle = null;
-    bargeActive = false;
-    bargeCalibrated = false;
-    return handle;
-  }
-
-  function checkBarge() {
-    if (!bargeActive || disposed) return;
-    const now = Date.now();
-    const rms = now - bargeLevelAt < 400 ? bargeLevel : 0;
-    if (!bargeCalibrated) {
-      bargeBaselinePeak = Math.max(bargeBaselinePeak, rms);
-      if (now - bargeStartedAt > 550) {
-        bargeCalibrated = true;
-        bargeThreshold = Math.max(0.04, Math.min(0.22, bargeBaselinePeak * 1.8));
-      }
-      return;
-    }
-    if (rms > bargeThreshold) bargeLoudFrames += 1;
-    else bargeLoudFrames = Math.max(0, bargeLoudFrames - 1);
-    if (bargeLoudFrames >= 3) {
-      task.spawn(() => triggerBargeIn());
-    }
-  }
-
-  function startBargeMonitor() {
-    if (
-      disposed ||
-      bargeActive ||
-      bargeStarting ||
-      bargeTransition ||
-      !conversationActive() ||
-      !output ||
-      mode !== "speaking"
-    ) {
-      return;
-    }
-    const gen = ++bargeGen;
-    bargeStarting = true;
-    task.spawn(async () => {
-      let handle = null;
-      try {
-        handle = await Audio.StartCaptureAsync({
-          sampleRate: SAMPLE_RATE,
-          channels: CHANNELS,
-          format: "pcm16",
-          maxSeconds: 300,
-        });
-      } catch {
-        handle = null;
-      }
-      if (
-        gen !== bargeGen ||
-        disposed ||
-        bargeActive ||
-        bargeTransition ||
-        !conversationActive() ||
-        !output ||
-        mode !== "speaking" ||
-        !handle
-      ) {
-        if (handle) {
-          try {
-            handle.Cancel();
-          } catch {}
-        }
-        if (gen === bargeGen) bargeStarting = false;
-        return;
-      }
-      bargeStarting = false;
-      bargeActive = true;
-      bargeHandle = handle;
-      bargeStartedAt = Date.now();
-      bargeCalibrated = false;
-      bargeBaselinePeak = 0;
-      bargeThreshold = 0.04;
-      bargeLoudFrames = 0;
-      bargeLevel = 0;
-      bargeLevelAt = 0;
-      try {
-        bargeLevelConn = handle.Level.Connect((level) => {
-          bargeLevel = typeof level === "number" && Number.isFinite(level) ? level : 0;
-          bargeLevelAt = Date.now();
-        });
-      } catch (cause) {
-        bargeLevelConn = null;
-        console.error("[voice] barge level meter unavailable", cause);
-      }
-      bargeTimer = setInterval(() => {
-        checkBarge();
-      }, 90);
-    });
-  }
-
-  async function triggerBargeIn() {
-    if (disposed || bargeTransition) return;
-    bargeTransition = true;
-    if (listenTimer) {
-      clearTimeout(listenTimer);
-      listenTimer = 0;
-    }
-    const monitorHandle = detachBargeHandle();
-    clientToken += 1;
-    clientQueue.length = 0;
-    clientPlaying = false;
-    try {
-      Audio.Stop();
-    } catch {}
-    const done = clientAudioDone;
-    clientAudioDone = null;
-    if (done) done();
-    turnActive = false;
-    turnToken += 1;
-    const session = snapshotSession(currentSession());
-    void rpc("playback", { state: "idle" }, session).catch(() => {});
-    void rpc("stop", {}, session).catch(() => {});
-    let prefix = null;
-    if (monitorHandle) {
-      try {
-        prefix = tailPcm(await monitorHandle.StopAsync(), BARGE_TAIL_SECONDS);
-      } catch {
-        try {
-          monitorHandle.Cancel();
-        } catch {}
-      }
-    }
-    if (disposed || !conversationActive() || projectKey(currentSession()) === "") {
-      bargeTransition = false;
-      setMode("idle");
-      maybeListen(300);
-      return;
-    }
-    const snapshot = snapshotSession(currentSession());
-    starting = true;
-    startingKind = "conversation";
-    error = "";
-    changed.Fire();
-    try {
-      const handle = await Audio.StartCaptureAsync({
-        sampleRate: SAMPLE_RATE,
-        channels: CHANNELS,
-        format: "pcm16",
-        maxSeconds: Math.round(MAX_CAPTURE_MS / 1000),
-      });
-      if (!handle) throw new Error("Microphone capture is unavailable.");
-      if (disposed || !conversationActive() || mode === "working") {
-        try {
-          handle.Cancel();
-        } catch {}
-        starting = false;
-        bargeTransition = false;
-        if (!disposed) {
-          setMode("idle");
-          maybeListen(300);
-        }
-        return;
-      }
-      starting = false;
-      activateCapture(handle, "conversation", prefix, true, snapshot);
-      bargeTransition = false;
-      changed.Fire();
-    } catch (cause) {
-      starting = false;
-      bargeTransition = false;
-      setMode("idle");
-      notify("Microphone unavailable: " + messageOf(cause), "error");
-      maybeListen(1200);
-    }
   }
 
   function handleSpeechEvent(data) {
@@ -1099,15 +834,12 @@ module.exports = plugin.defineWindow((ctx) => {
           notify("Recording stopped because a reply started speaking.", "default");
         }
       }
-      if (bargeTransition) return;
       if (mode !== "speaking") setMode("speaking");
-      startBargeMonitor();
       return;
     }
     if (state === "idle") {
-      if (clientPlaying || bargeTransition) return;
+      if (clientPlaying) return;
       if (mode === "speaking") {
-        stopBargeMonitor();
         turnActive = false;
         setMode("idle");
         maybeListen();
@@ -1133,7 +865,6 @@ module.exports = plugin.defineWindow((ctx) => {
 
   async function stopSpeaking() {
     const wasSpeaking = mode === "speaking" || clientPlaying;
-    stopBargeMonitor();
     cancelClientSpeech();
     if (wasSpeaking) {
       turnActive = false;
@@ -1147,7 +878,6 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function interruptForDictation() {
-    stopBargeMonitor();
     cancelClientSpeech();
     turnActive = false;
     turnToken += 1;
@@ -1188,7 +918,6 @@ module.exports = plugin.defineWindow((ctx) => {
     const activeHere = conversation && scope !== "" && conversationProject === scope;
     if (activeHere) {
       const wasActive = mode === "speaking" || mode === "working" || clientPlaying;
-      stopBargeMonitor();
       cancelClientSpeech();
       conversation = false;
       conversationProject = "";
@@ -1208,7 +937,6 @@ module.exports = plugin.defineWindow((ctx) => {
       return;
     }
     if (conversation) {
-      stopBargeMonitor();
       cancelClientSpeech();
       void rpc("stop", {}, session).catch(() => {});
       task.spawn(() => stopCapture(true));
@@ -1226,13 +954,13 @@ module.exports = plugin.defineWindow((ctx) => {
       output ? "Conversation mode on. Speak naturally." : "Conversation mode on. Spoken replies are muted.",
       output ? "success" : "default",
     );
-    if (mode === "idle" && !captureActive && !capStopping && !starting && !bargeTransition) {
+    if (mode === "idle" && !captureActive && !capStopping && !starting) {
       task.spawn(() => startListening("conversation"));
     }
   }
 
   async function startListening(kind) {
-    if (disposed || starting || captureActive || capStopping || bargeTransition) return;
+    if (disposed || starting || captureActive || capStopping) return;
     if (kind === "conversation" && !conversationActive()) return;
     if (mode === "transcribing" || mode === "speaking" || mode === "working") return;
     const session = currentSession();
@@ -1301,7 +1029,6 @@ module.exports = plugin.defineWindow((ctx) => {
         mode === "speaking" ||
         mode === "working" ||
         capStopping ||
-        bargeTransition ||
         (kind === "conversation" && !conversationActive())
       ) {
         try {
@@ -1312,7 +1039,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       starting = false;
       startingKind = kind;
-      activateCapture(handle, kind, null, false, snapshot);
+      activateCapture(handle, kind, snapshot);
     } catch (cause) {
       captureActive = false;
       setMode("idle");
@@ -1334,7 +1061,6 @@ module.exports = plugin.defineWindow((ctx) => {
       if (typeof result.orchestrator === "boolean") orchestratorOn = result.orchestrator;
       changed.Fire();
       if (!result.enabled) {
-        stopBargeMonitor();
         cancelClientSpeech();
         await rpc("stop", {}, currentSession()).catch(() => {});
         if (mode === "speaking" || mode === "working") {
@@ -1574,18 +1300,14 @@ module.exports = plugin.defineWindow((ctx) => {
           orchestratorOn = value.orchestrator;
           changed.Fire();
         }
-        if (clientPlaying || bargeActive || bargeTransition || bargeStarting) return;
+        if (clientPlaying) return;
         const active = !!value.speaking || !!value.busy;
         if (!active && mode === "speaking") {
-          stopBargeMonitor();
           turnActive = false;
           setMode("idle");
           maybeListen();
         } else if (!!value.speaking && mode === "idle") {
           setMode("speaking");
-          startBargeMonitor();
-        } else if (!!value.speaking && mode === "speaking") {
-          startBargeMonitor();
         }
       } catch {}
     });
@@ -1599,7 +1321,6 @@ module.exports = plugin.defineWindow((ctx) => {
       if (typeof status.orchestrator === "boolean") orchestratorOn = status.orchestrator;
       if (status.speaking && mode === "idle") {
         mode = "speaking";
-        startBargeMonitor();
       }
       changed.Fire();
       if (!status.modelReady) {
@@ -1627,33 +1348,17 @@ module.exports = plugin.defineWindow((ctx) => {
       clearInterval(capSilenceTimer);
       capSilenceTimer = 0;
     }
-    if (bargeTimer) {
-      clearInterval(bargeTimer);
-      bargeTimer = 0;
-    }
     if (capLevelConn) {
       try {
         capLevelConn.Disconnect();
       } catch {}
       capLevelConn = null;
     }
-    if (bargeLevelConn) {
-      try {
-        bargeLevelConn.Disconnect();
-      } catch {}
-      bargeLevelConn = null;
-    }
     if (capHandle) {
       try {
         capHandle.Cancel();
       } catch {}
       capHandle = null;
-    }
-    if (bargeHandle) {
-      try {
-        bargeHandle.Cancel();
-      } catch {}
-      bargeHandle = null;
     }
     clientToken += 1;
     clientQueue.length = 0;
